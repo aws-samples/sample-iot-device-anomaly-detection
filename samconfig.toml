@@ -1,0 +1,220 @@
+# IoT Device Anomaly Detection - SAM Configuration
+# 
+# Usage:
+#   sam deploy                    # Deploy using default (dev) profile
+#   sam deploy --config-env staging  # Deploy using staging profile
+#   sam deploy --config-env prod  # Deploy using prod profile
+#
+# DynamoDB Capacity Sizing Guide (MetricsWriteCapacity):
+#   Devices | 1-min slide | 5-min slide
+#   --------|-------------|------------
+#   100     | 5           | 5
+#   1,000   | 17          | 5
+#   10,000  | 162         | 35
+#   100,000 | 1,620       | 335
+#   1,000,000| 16,200     | 3,335
+#
+# MetricsReadCapacity ≈ 50% of MetricsWriteCapacity
+# AutoScalingMaxCapacity = cost safety ceiling (peak + 50% headroom)
+#
+version = 0.1
+
+# =============================================================================
+# Default (Development) Environment
+# ~100 devices, 1-min slide for fast feedback
+# =============================================================================
+[default.global.parameters]
+stack_name = "iot-device-anomaly-detection"
+region = "us-west-2"
+
+[default.build.parameters]
+# Containerized SAM build (--use-container) is the default, so the host needs no
+# python3.11 for the python3.11 Lambda runtime. scripts/build.sh overrides to a
+# local build (--no-use-container) only under Colima on macOS, where the SAM build
+# container fails (that local path then needs python3.11 on PATH). The Flink package
+# build uses Docker pinned to linux/amd64 - see scripts/flink-build.sh.
+parallel = true
+cached = true
+use_container = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "WindowSizeMinutes=5",
+    "WindowSlideMinutes=1",
+    "MetricsRetentionHours=24",
+    "MLMinDataPoints=10000",
+    "MLMinDataAgeDays=7",
+    "MLRetrainDays=7",
+    "MetricsWriteCapacity=5",
+    "MetricsReadCapacity=5",
+    "AutoScalingMaxCapacity=100",
+    "AutoScalingTargetUtilization=70"
+]
+
+[default.validate.parameters]
+lint = true
+
+[default.local_invoke.parameters]
+env_vars = "env.json"
+
+# =============================================================================
+# Staging Environment
+# ~10,000 devices, 5-min slide for cost optimization
+# =============================================================================
+[staging.global.parameters]
+stack_name = "iot-device-anomaly-detection-staging"
+region = "us-west-2"
+
+[staging.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[staging.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "WindowSizeMinutes=5",
+    "WindowSlideMinutes=5",
+    "MetricsRetentionHours=48",
+    "MLMinDataPoints=10000",
+    "MLMinDataAgeDays=7",
+    "MLRetrainDays=7",
+    "MetricsWriteCapacity=35",
+    "MetricsReadCapacity=20",
+    "AutoScalingMaxCapacity=1000",
+    "AutoScalingTargetUtilization=70"
+]
+
+# =============================================================================
+# Production Environment
+# ~100,000 devices, 5-min slide, higher retention, alerts enabled
+# =============================================================================
+[prod.global.parameters]
+stack_name = "iot-device-anomaly-detection-prod"
+region = "us-west-2"
+
+[prod.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[prod.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = true
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "WindowSizeMinutes=5",
+    "WindowSlideMinutes=5",
+    "MetricsRetentionHours=168",
+    "MLMinDataPoints=10000",
+    "MLMinDataAgeDays=7",
+    "MLRetrainDays=7",
+    "MetricsWriteCapacity=335",
+    "MetricsReadCapacity=170",
+    "AutoScalingMaxCapacity=40000",
+    "AutoScalingTargetUtilization=70",
+    "AlertEmail=alerts@example.com"
+]
+
+# =============================================================================
+# Cost-optimization scenario presets (from the Cost Optimization Guide).
+# These demonstrate the cost LEVERS; for exact capacity sizing to your fleet,
+# use the guided wizard:  python3 scripts/deploy_wizard.py
+# Deploy with:  sam deploy --config-env <connect-only|targeted|full-optimized|max-savings>
+# (or via the project deploy flow with STACK_NAME/REGION + PARAM_OVERRIDES).
+# =============================================================================
+
+# Scenario A - Connect Only Monitor: connection/auth/disconnect only, 15-min slide.
+[connect-only.global.parameters]
+stack_name = "iot-device-anomaly-detection-connect-only"
+region = "us-west-2"
+
+[connect-only.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[connect-only.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = false
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "FeatureTier=LifecycleOnly",
+    "WindowSlideMinutes=15",
+    "CreateAlarms=true",
+]
+
+# Scenario B - Targeted Message Monitor: scoped topic, send-side only, 15-min slide.
+[targeted.global.parameters]
+stack_name = "iot-device-anomaly-detection-targeted"
+region = "us-west-2"
+
+[targeted.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[targeted.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = false
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "FeatureTier=Standard",
+    "MonitoredTopicFilter=devices/+/telemetry",
+    "WindowSlideMinutes=15",
+    "CreateAlarms=true",
+]
+
+# Scenario C - Full Monitor, Higher Latency: send-side, tumbling 5-min window.
+[full-optimized.global.parameters]
+stack_name = "iot-device-anomaly-detection-full-optimized"
+region = "us-west-2"
+
+[full-optimized.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[full-optimized.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = false
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "FeatureTier=Standard",
+    "WindowType=TUMBLE",
+    "WindowSlideMinutes=5",
+    "CreateAlarms=true",
+]
+
+# Scenario D - Maximum Savings: lifecycle-only, 1-hour slide. True split-fleet
+# Scenario D uses TWO stacks (this + a scoped Standard stack) - see CustomizationGuide.md.
+[max-savings.global.parameters]
+stack_name = "iot-device-anomaly-detection-max-savings"
+region = "us-west-2"
+
+[max-savings.build.parameters]
+parallel = true
+cached = true
+use_container = true
+
+[max-savings.deploy.parameters]
+capabilities = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset = false
+resolve_s3 = true
+fail_on_empty_changeset = false
+parameter_overrides = [
+    "FeatureTier=LifecycleOnly",
+    "WindowSlideMinutes=60",
+    "CreateAlarms=true",
+]

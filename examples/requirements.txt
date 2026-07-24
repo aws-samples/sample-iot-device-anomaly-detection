@@ -1,0 +1,10 @@
+# IoT Device Anomaly Detection Examples - Dependencies
+# Install with: pip install -r examples/requirements.txt
+
+boto3>=1.28.0
+requests>=2.31.0
+
+# AWS IoT Device SDK v2 (Apache-2.0) for standard MQTT over TLS with X.509
+# certificate authentication. Same SDK the test simulators use; replaces Eclipse
+# Paho (EPL-2.0) for permissive redistribution. Pulls in awscrt.
+awsiotsdk>=1.11.0

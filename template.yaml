@@ -1,0 +1,2163 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  IoT Device Anomaly Detection - Cloud-side device monitoring with 
+  sliding window aggregation, rule-based detection, and ML anomaly detection
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        LOG_LEVEL: !Ref LogLevel
+        PROFILES_TABLE: !Ref ProfilesTable
+        METRICS_TABLE: !Ref MetricsTable
+        VIOLATIONS_TABLE: !Ref ViolationsTable
+        DEVICE_GROUPS_TABLE: !Ref DeviceGroupsTable
+        ML_BUCKET: !Ref MLBucket
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+
+Parameters:
+  LogLevel:
+    Type: String
+    Default: WARNING
+    AllowedValues:
+      - DEBUG
+      - INFO
+      - WARNING
+      - ERROR
+    Description: >
+      Lambda log verbosity. Defaults to WARNING (errors and warnings only) to
+      minimize CloudWatch Logs cost. Set to INFO or DEBUG to troubleshoot.
+
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email address for violation alerts
+
+  WindowSizeMinutes:
+    Type: Number
+    Default: 5
+    Description: Sliding window size in minutes
+
+  WindowSlideMinutes:
+    Type: Number
+    Default: 1
+    Description: Sliding window slide interval in minutes (HOP only)
+
+  WindowType:
+    Type: String
+    Default: HOP
+    AllowedValues: [HOP, TUMBLE]
+    Description: >-
+      Aggregation window type. HOP = sliding (overlapping, uses WindowSlideMinutes);
+      TUMBLE = non-overlapping (one row per WindowSizeMinutes, less Flink state).
+
+  MetricsRetentionHours:
+    Type: Number
+    Default: 24
+    Description: >-
+      Metrics retention in hours. Applied by the Flink job as the DynamoDB
+      metrics-table TTL (UNIX_TIMESTAMP() + MetricsRetentionHours * 3600).
+
+  FeatureTier:
+    Type: String
+    Default: LifecycleOnly
+    AllowedValues: [LifecycleOnly, Standard, Full]
+    Description: >-
+      Which IoT Rules to deploy (primary cost lever).
+      LifecycleOnly = connect/disconnect/auth/sourceIp metrics only (no message rules).
+      Standard = LifecycleOnly + send-side message metrics (Messages rule).
+      Full = Standard + received-message metrics (Received rule).
+
+  MonitoredTopicFilter:
+    Type: String
+    Default: "#"
+    Description: >-
+      MQTT topic filter for the Messages rule (cost lever). Use a specific
+      filter (e.g. devices/+/telemetry) to reduce IoT Rules triggers. Default
+      '#' monitors all broker traffic.
+
+  MLMinDataPoints:
+    Type: Number
+    Default: 10000
+    Description: Minimum data points before ML training
+
+  MLMinDataAgeDays:
+    Type: Number
+    Default: 7
+    Description: Minimum data age (days) before ML training
+
+  MLRetrainDays:
+    Type: Number
+    Default: 7
+    Description: Retrain ML model after this many days
+
+  # DynamoDB Provisioned Capacity Parameters
+  MetricsWriteCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 5
+    Description: >-
+      Base write capacity (WCU) for Metrics table.
+      Sizing: devices x 0.0033 for 5-min slide, devices x 0.016 for 1-min slide.
+      Auto-scaling adjusts from this base up to AutoScalingMaxCapacity.
+
+  MetricsReadCapacity:
+    Type: Number
+    Default: 5
+    MinValue: 5
+    Description: >-
+      Base read capacity (RCU) for Metrics table.
+      Sizing: approximately half of MetricsWriteCapacity.
+
+  AutoScalingMaxCapacity:
+    Type: Number
+    Default: 100
+    MinValue: 5
+    Description: >-
+      Maximum auto-scaling capacity for the Metrics table (WCU and RCU).
+      Acts as a cost safety ceiling. Set to expected peak + 50% headroom.
+
+  AutoScalingTargetUtilization:
+    Type: Number
+    Default: 70
+    MinValue: 20
+    MaxValue: 90
+    Description: >-
+      Target utilization percentage for DynamoDB auto-scaling (all tables).
+      70% is recommended (30% headroom for spikes before throttling).
+
+  # ---- Scale parameters (stream + compute) ----
+
+  EventsStreamShardCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    Description: >-
+      Kinesis shards for the events stream. Size to peak events/sec
+      (1 shard ~= 1,000 records/sec): ~4 at 100K devices, ~28 at 1M.
+
+  FlinkParallelism:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: >-
+      Managed Flink parallelism (KPU): ~2-4 at 10K-100K devices, 8-16 at 1M.
+
+  FlinkAutoScalingEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable Managed Flink auto-scaling (recommended at 100K+ devices).
+
+  DeviceGroupsMaxCapacity:
+    Type: Number
+    Default: 1000
+    MinValue: 5
+    Description: >-
+      Auto-scaling max capacity (WCU/RCU) for the DeviceGroups table and its GSI.
+      Raise for 100K+ devices (1000 is a known bottleneck at scale).
+
+  AnalyzerReservedConcurrency:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    Description: >-
+      Reserved concurrency for the Analyzer Lambda. 0 = unreserved (default).
+      Consider ~300 at 1M devices on a 1-minute slide.
+
+  CreateAlarms:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create operational CloudWatch alarms (Flink health, Kinesis lag, DynamoDB
+      throttling, Analyzer errors/throttles) wired to the alert SNS topic.
+
+  BasicIngestMode:
+    Type: String
+    Default: "create"
+    AllowedValues: ["off", "append", "create"]
+    Description: >-
+      Basic Ingest support (no per-message Lambda). off = none. append = attach a
+      native Kinesis action to a customer's existing rule (we never change their
+      SQL); the message is forwarded to the SSE-encrypted raw-ingest stream and
+      normalized in Flink (device id from the body path). create = a managed rule
+      that forwards the message (plus clientid/size projections) to that stream,
+      leaving the body available to the customer.
+
+  BasicIngestBodyDeviceIdPath:
+    Type: String
+    Default: ""
+    Description: >-
+      (append) Dot-notation JSON path to the device id in the forwarded message
+      body; Flink resolves the device id from it when the rule SELECT is not
+      augmented with idl_deviceId (e.g. "deviceId" or "meta.id").
+
+  ManageIotLogging:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Whether this stack manages account/region IoT v2 logging (creates the
+      AWSIotLogsV2 log group, the AWS::IoT::Logging singleton, and its role).
+      IoT v2 logging is an account+region singleton, so set this to "false" if
+      your account already has it configured in this region (otherwise the
+      create conflicts). Auth-failure detection then attaches to the existing
+      AWSIotLogsV2 log group.
+
+  EnableEncryptionKey:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create a customer-managed KMS key (CMK) and use it to encrypt the DynamoDB
+      tables and the alert SNS topic at rest. Default "true" (the secure default,
+      what security scanners review); its cost is negligible (one KMS key plus
+      cached data keys). Set "false" to fall back to free AWS-owned SSE on DynamoDB
+      and an unencrypted SNS topic.
+
+Conditions:
+  ManageIotLoggingCond: !Equals [!Ref ManageIotLogging, "true"]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  EnableMessagesRule: !Or
+    - !Equals [!Ref FeatureTier, Standard]
+    - !Equals [!Ref FeatureTier, Full]
+  EnableReceivedRule: !Equals [!Ref FeatureTier, Full]
+  HasAnalyzerReservedConcurrency: !Not [!Equals [!Ref AnalyzerReservedConcurrency, 0]]
+  CreateAlarmsCond: !Equals [!Ref CreateAlarms, "true"]
+  BIAppend: !Equals [!Ref BasicIngestMode, "append"]
+  BICreate: !Equals [!Ref BasicIngestMode, "create"]
+  BasicIngestEnabled: !Or [!Condition BIAppend, !Condition BICreate]
+  HasBodyDevicePath: !Not [!Equals [!Ref BasicIngestBodyDeviceIdPath, ""]]
+  UseEncryptionKey: !Equals [!Ref EnableEncryptionKey, "true"]
+
+Resources:
+
+  #############################################
+  # KMS (shared CMK for DynamoDB + SNS at rest)
+  #############################################
+
+  # A single customer-managed key shared by the DynamoDB tables and the alert SNS
+  # topic, created only when EnableEncryptionKey=true. The key policy grants
+  # CloudWatch the data-key permissions it needs to publish alarm notifications to
+  # the SSE-encrypted SNS topic (the AWS-managed alias/aws/sns key cannot, which
+  # is why a CMK is used here).
+  EncryptionKey:
+    Type: AWS::KMS::Key
+    Condition: UseEncryptionKey
+    Properties:
+      Description: !Sub "${AWS::StackName} shared CMK (DynamoDB tables + alert SNS topic)"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableScopedIamDelegation
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action:
+              - kms:DescribeKey
+              - kms:GetKeyPolicy
+              - kms:GetKeyRotationStatus
+              - kms:ListResourceTags
+              - kms:PutKeyPolicy
+              - kms:EnableKeyRotation
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:CreateGrant
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:Decrypt
+              - kms:GenerateDataKey
+            Resource: "*"
+          - Sid: AllowCloudWatchAlarmsToPublishToEncryptedTopic
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:GenerateDataKey*
+              - kms:Decrypt
+            Resource: "*"
+
+  EncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Condition: UseEncryptionKey
+    Properties:
+      AliasName: !Sub "alias/${AWS::StackName}"
+      TargetKeyId: !Ref EncryptionKey
+
+  # Grants the consuming service roles use of the shared CMK: DynamoDB SSE
+  # decrypt / data-key generation (table reads/writes, incl. the metrics stream)
+  # and SNS publish to the encrypted alert topic. Attached only when
+  # EnableEncryptionKey=true. AuthFailures/Heartbeat are Kinesis-only (no CMK).
+  CmkAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: UseEncryptionKey
+    Properties:
+      Description: !Sub "Use of the ${AWS::StackName} shared CMK by service roles"
+      Roles:
+        - !Ref ApiFunctionRole
+        - !Ref AnalyzerFunctionRole
+        - !Ref LifecycleEnricherFunctionRole
+        - !Ref GroupSyncFunctionRole
+        - !Ref MLProcessorFunctionRole
+        - !Ref FlinkRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: !GetAtt EncryptionKey.Arn
+
+  #############################################
+  # API GATEWAY
+  #############################################
+
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      StageName: Prod
+      TracingEnabled: true
+      AccessLogSetting:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","resourcePath":"$context.resourcePath","status":"$context.status","protocol":"$context.protocol","responseLength":"$context.responseLength"}'
+      Auth:
+        DefaultAuthorizer: AWS_IAM
+        InvokeRole: NONE
+      Cors:
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Amz-Date,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+
+  # Account-level API Gateway CloudWatch Logs role (singleton) + the access-log
+  # group, required for the stage's AccessLogSetting to deliver logs. NOTE: the
+  # API Gateway CloudWatch role is an account+region singleton - deploying this
+  # stack sets it for the account (overwriting any existing one).
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DependsOn: ApiGatewayAccount
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-access-logs"
+      RetentionInDays: 30
+
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  #############################################
+  # KINESIS STREAMS
+  #############################################
+
+  EventsStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub "${AWS::StackName}-events"
+      ShardCount: !Ref EventsStreamShardCount
+      RetentionPeriodHours: 24
+      # Encrypt at rest with the AWS-managed Kinesis key (no monthly key fee;
+      # transparent to producers/consumers via kms:ViaService).
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+
+  # Raw ingest stream: Basic Ingest (append + create) forwards the full message
+  # here; Flink normalizes it. Separate from the canonical events stream so the
+  # broker (Standard/Full) path stays byte-identical. SSE-encrypted, in-account.
+  RawIngestStream:
+    Type: AWS::Kinesis::Stream
+    Condition: BasicIngestEnabled
+    Properties:
+      Name: !Sub "${AWS::StackName}-raw-ingest"
+      ShardCount: !Ref EventsStreamShardCount
+      RetentionPeriodHours: 24
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+      StreamModeDetails:
+        StreamMode: PROVISIONED
+
+  ViolationsStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub "${AWS::StackName}-violations"
+      ShardCount: 1
+      RetentionPeriodHours: 24
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+      StreamModeDetails:
+        StreamMode: PROVISIONED
+
+  #############################################
+  # S3 BUCKETS
+  #############################################
+
+  # Dedicated bucket that receives S3 server access logs for MLBucket.
+  AccessLogsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-logs-${AWS::AccountId}-${AWS::Region}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      # Terminal server-access-log bucket: logs to itself (separate prefix) so it
+      # also satisfies access-logging without needing yet another log bucket.
+      LoggingConfiguration:
+        DestinationBucketName: !Sub "${AWS::StackName}-logs-${AWS::AccountId}-${AWS::Region}"
+        LogFilePrefix: self-access-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireAccessLogs
+            Status: Enabled
+            ExpirationInDays: 90
+
+  AccessLogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AccessLogsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowS3ServerAccessLogging
+            Effect: Allow
+            Principal:
+              Service: logging.s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AccessLogsBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref "AWS::AccountId"
+
+  MLBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: AccessLogsBucketPolicy
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-ml-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: ml-bucket-access-logs/
+      LifecycleConfiguration:
+        Rules:
+          - Id: CleanupOldTrainingData
+            Status: Enabled
+            Prefix: training-data/
+            ExpirationInDays: 30
+
+  # FlinkCodeBucket is created by the deploy script (scripts/deploy.sh)
+  # before SAM deploy runs, so the Flink application can reference the
+  # zip artifact at stack creation time.
+
+  #############################################
+  # DYNAMODB TABLES (Provisioned + Auto-Scaling)
+  #############################################
+
+  # Profiles Table - Low traffic, fixed capacity, no auto-scaling needed
+  ProfilesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-profiles"
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: !If [UseEncryptionKey, "KMS", !Ref "AWS::NoValue"]
+        KMSMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      AttributeDefinitions:
+        - AttributeName: profileName
+          AttributeType: S
+      KeySchema:
+        - AttributeName: profileName
+          KeyType: HASH
+
+  # Metrics Table - Highest traffic table, parameterized capacity with auto-scaling
+  MetricsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-metrics"
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: !If [UseEncryptionKey, "KMS", !Ref "AWS::NoValue"]
+        KMSMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref MetricsReadCapacity
+        WriteCapacityUnits: !Ref MetricsWriteCapacity
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+        - AttributeName: windowEnd
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+        - AttributeName: windowEnd
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+
+  # Violations Table - Moderate traffic, auto-scaled
+  ViolationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-violations"
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: !If [UseEncryptionKey, "KMS", !Ref "AWS::NoValue"]
+        KMSMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+        - AttributeName: violationId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: groupArn
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+        - AttributeName: violationId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: status-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
+        - IndexName: group-index
+          KeySchema:
+            - AttributeName: groupArn
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
+
+  # Device Groups Table - Moderate traffic during sync, auto-scaled
+  DeviceGroupsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-device-groups"
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: !If [UseEncryptionKey, "KMS", !Ref "AWS::NoValue"]
+        KMSMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 10
+        WriteCapacityUnits: 5
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+        - AttributeName: groupArn
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: group-index
+          KeySchema:
+            - AttributeName: groupArn
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
+
+  # Device State Table - Tracks connection state for disconnect duration calculation
+  DeviceStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-device-state"
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: !If [UseEncryptionKey, "KMS", !Ref "AWS::NoValue"]
+        KMSMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      AttributeDefinitions:
+        - AttributeName: deviceId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: deviceId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  #############################################
+  # DYNAMODB AUTO-SCALING
+  #############################################
+
+  # ---- Metrics Table Auto-Scaling (highest traffic) ----
+
+  MetricsWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref AutoScalingMaxCapacity
+      MinCapacity: !Ref MetricsWriteCapacity
+      ResourceId: !Sub "table/${MetricsTable}"
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  MetricsWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-metrics-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref MetricsWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  MetricsReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref AutoScalingMaxCapacity
+      MinCapacity: !Ref MetricsReadCapacity
+      ResourceId: !Sub "table/${MetricsTable}"
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  MetricsReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-metrics-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref MetricsReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- Violations Table Auto-Scaling ----
+
+  ViolationsWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}"
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  ViolationsReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}"
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- Violations GSI: status-index Auto-Scaling ----
+
+  ViolationsStatusIdxWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}/index/status-index"
+      ScalableDimension: dynamodb:index:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsStatusIdxWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-status-idx-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsStatusIdxWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  ViolationsStatusIdxReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}/index/status-index"
+      ScalableDimension: dynamodb:index:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsStatusIdxReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-status-idx-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsStatusIdxReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- Violations GSI: group-index Auto-Scaling ----
+
+  ViolationsGroupIdxWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}/index/group-index"
+      ScalableDimension: dynamodb:index:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsGroupIdxWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-group-idx-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsGroupIdxWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  ViolationsGroupIdxReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${ViolationsTable}/index/group-index"
+      ScalableDimension: dynamodb:index:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  ViolationsGroupIdxReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-violations-group-idx-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ViolationsGroupIdxReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- DeviceGroups Table Auto-Scaling ----
+
+  DeviceGroupsWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref DeviceGroupsMaxCapacity
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceGroupsTable}"
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceGroupsWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-groups-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceGroupsWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  DeviceGroupsReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref DeviceGroupsMaxCapacity
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceGroupsTable}"
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceGroupsReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-groups-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceGroupsReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- DeviceGroups GSI: group-index Auto-Scaling ----
+
+  DeviceGroupsGsiWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref DeviceGroupsMaxCapacity
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceGroupsTable}/index/group-index"
+      ScalableDimension: dynamodb:index:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceGroupsGsiWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-groups-gsi-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceGroupsGsiWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  DeviceGroupsGsiReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref DeviceGroupsMaxCapacity
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceGroupsTable}/index/group-index"
+      ScalableDimension: dynamodb:index:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceGroupsGsiReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-groups-gsi-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceGroupsGsiReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # ---- DeviceState Table Auto-Scaling ----
+
+  DeviceStateWriteTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceStateTable}"
+      ScalableDimension: dynamodb:table:WriteCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceStateWritePolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-state-write"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceStateWriteTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBWriteCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  DeviceStateReadTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 1000
+      MinCapacity: 5
+      ResourceId: !Sub "table/${DeviceStateTable}"
+      ScalableDimension: dynamodb:table:ReadCapacityUnits
+      ServiceNamespace: dynamodb
+
+  DeviceStateReadPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-device-state-read"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref DeviceStateReadTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: DynamoDBReadCapacityUtilization
+        TargetValue: !Ref AutoScalingTargetUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  #############################################
+  # SNS ALERTING
+  #############################################
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: IoT Device Anomaly Detection Alerts
+      # Encrypted at rest with the shared customer-managed key when
+      # EnableEncryptionKey=true. That key's policy grants cloudwatch.amazonaws.com
+      # the data-key permissions CloudWatch alarms need to publish to the encrypted
+      # topic (the AWS-managed alias/aws/sns key can't, which is why a CMK is used).
+      # When EnableEncryptionKey=false the topic is unencrypted (operator's choice).
+      KmsMasterKeyId: !If [UseEncryptionKey, !Ref EncryptionKey, !Ref "AWS::NoValue"]
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      Protocol: email
+      TopicArn: !Ref AlertTopic
+      Endpoint: !Ref AlertEmail
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - "sns:Publish"
+              - "sns:Subscribe"
+              - "sns:Receive"
+              - "sns:GetTopicAttributes"
+              - "sns:SetTopicAttributes"
+              - "sns:AddPermission"
+              - "sns:RemovePermission"
+              - "sns:DeleteTopic"
+              - "sns:ListSubscriptionsByTopic"
+            Resource: !Ref AlertTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowAnalyzerPublish
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt AnalyzerFunctionRole.Arn
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+          - Sid: AllowCloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"
+          - Sid: AllowInAccountComputeSubscribe
+            Effect: Allow
+            Principal: "*"
+            Action: "sns:Subscribe"
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                AWS:SourceOwner: !Ref AWS::AccountId
+                sns:Protocol:
+                  - lambda
+                  - sqs
+
+  #############################################
+  # IOT RULES
+  #############################################
+
+  # Rule for device lifecycle events (connect/disconnect)
+  # Routes to Lambda for disconnect duration enrichment before Kinesis
+  LifecycleRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: iotdeviceanomalydetection_lifecycle
+      TopicRulePayload:
+        Description: Capture device connect/disconnect events and enrich with duration
+        Sql: >-
+          SELECT 
+            eventType,
+            clientId as deviceId,
+            timestamp() as ts,
+            ipAddress as sourceIp
+          FROM '$aws/events/presence/+/+'
+        AwsIotSqlVersion: "2016-03-23"
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt LifecycleEnricherFunction.Arn
+        ErrorAction:
+          CloudwatchLogs:
+            LogGroupName: !Ref IoTRuleErrorLogGroup
+            RoleArn: !GetAtt IoTRuleRole.Arn
+
+  # Rule for MQTT messages (sent by devices)
+  MessagesRule:
+    Type: AWS::IoT::TopicRule
+    Condition: EnableMessagesRule
+    Properties:
+      RuleName: iotdeviceanomalydetection_messages
+      TopicRulePayload:
+        Description: Capture MQTT publish events for sent metrics
+        Sql: !Sub >-
+          SELECT 
+            'message' as eventType,
+            clientid() as deviceId,
+            timestamp() as ts,
+            topic() as topic,
+            length(encode(*, 'base64')) as msgSize,
+            sourceip() as sourceIp
+          FROM '${MonitoredTopicFilter}'
+        AwsIotSqlVersion: "2016-03-23"
+        Actions:
+          - Kinesis:
+              StreamName: !Ref EventsStream
+              PartitionKey: "${clientid()}"
+              RoleArn: !GetAtt IoTRuleRole.Arn
+        ErrorAction:
+          CloudwatchLogs:
+            LogGroupName: !Ref IoTRuleErrorLogGroup
+            RoleArn: !GetAtt IoTRuleRole.Arn
+
+  # Rule for messages received by devices (topic pattern: devices/{deviceId}/commands)
+  # This captures the receiver side of bidirectional messaging
+  ReceivedRule:
+    Type: AWS::IoT::TopicRule
+    Condition: EnableReceivedRule
+    Properties:
+      RuleName: iotdeviceanomalydetection_received_messages
+      TopicRulePayload:
+        Description: Capture MQTT messages received by devices
+        Sql: >-
+          SELECT 
+            'received_message' as eventType,
+            topic(2) as deviceId,
+            timestamp() as ts,
+            topic() as topic,
+            length(encode(*, 'base64')) as msgSize,
+            sourceip() as sourceIp
+          FROM 'devices/+/commands'
+        AwsIotSqlVersion: "2016-03-23"
+        Actions:
+          - Kinesis:
+              StreamName: !Ref EventsStream
+              PartitionKey: "${topic(2)}"
+              RoleArn: !GetAtt IoTRuleRole.Arn
+        ErrorAction:
+          CloudwatchLogs:
+            LogGroupName: !Ref IoTRuleErrorLogGroup
+            RoleArn: !GetAtt IoTRuleRole.Arn
+
+
+  # Basic Ingest managed monitoring rule (create). Devices publish to
+  # $aws/rules/iotdeviceanomalydetection_basic_ingest/<topic>. Forwards the message (SELECT *
+  # + idl_ projections) to the SSE'd raw-ingest stream via a direct Kinesis action
+  # (no Lambda); Flink normalizes it, and the body rides along for the customer.
+  BasicIngestManagedRule:
+    Type: AWS::IoT::TopicRule
+    Condition: BICreate
+    Properties:
+      RuleName: iotdeviceanomalydetection_basic_ingest
+      TopicRulePayload:
+        Description: IoT Device Anomaly Detection managed Basic Ingest monitoring rule (send-side metrics)
+        Sql: >-
+          SELECT
+            *,
+            clientid() as idl_deviceId,
+            timestamp() as idl_ts,
+            topic() as idl_topic,
+            length(encode(*, 'base64')) as idl_msgSize,
+            sourceip() as idl_sourceIp
+        AwsIotSqlVersion: "2016-03-23"
+        Actions:
+          - Kinesis:
+              StreamName: !Ref RawIngestStream
+              PartitionKey: "${clientid()}"
+              RoleArn: !GetAtt IoTRuleRole.Arn
+        ErrorAction:
+          CloudwatchLogs:
+            LogGroupName: !Ref IoTRuleErrorLogGroup
+            RoleArn: !GetAtt IoTRuleRole.Arn
+
+  #############################################
+  # IAM ROLES
+  #############################################
+
+  IoTRuleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-iot-rule-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: iot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: KinesisPutRecord
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                Resource:
+                  - !GetAtt EventsStream.Arn
+                  - !If [BasicIngestEnabled, !GetAtt RawIngestStream.Arn, !Ref "AWS::NoValue"]
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt IoTRuleErrorLogGroup.Arn
+
+  IoTRuleErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/iot/${AWS::StackName}/rule-errors"
+      RetentionInDays: 7
+
+  FlinkRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-flink-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: kinesisanalytics.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: KinesisAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:GetShardIterator
+                  - kinesis:GetRecords
+                  - kinesis:ListShards
+                Resource:
+                  - !GetAtt EventsStream.Arn
+                  - !If [BasicIngestEnabled, !GetAtt RawIngestStream.Arn, !Ref "AWS::NoValue"]
+              - Effect: Allow
+                Action:
+                  - kinesis:DescribeStream
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                Resource: !GetAtt ViolationsStream.Arn
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - !GetAtt MetricsTable.Arn
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "arn:aws:s3:::${AWS::StackName}-flink-${AWS::AccountId}-${AWS::Region}/*"
+        - PolicyName: CloudWatchAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # DescribeLogGroups and PutMetricData have no resource-level support,
+              # so they require "*" (read / telemetry-write only, no data access).
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+              # Log writes are constrained to this account/region's log groups.
+              - Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-sagemaker-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: []
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt MLBucket.Arn
+                  - !Sub "${MLBucket.Arn}/*"
+        - PolicyName: ECRPullForTrainingImages
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # ECR auth/pull for SageMaker training and hosting container images.
+              # These actions do not support resource-level permissions (auth token)
+              # or target AWS-owned algorithm repos, so they require "*".
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource: "*"
+        - PolicyName: CloudWatchLogsAndMetrics
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Training/endpoint log writes scoped to SageMaker's log groups.
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*"
+              # PutMetricData has no resource-level support.
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+
+  #############################################
+  # LAMBDA FUNCTIONS
+  #############################################
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      Handler: api.handler
+      CodeUri: src/
+      Description: IoT Device Anomaly Detection REST API
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProfilesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MetricsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ViolationsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DeviceGroupsTable
+        - Statement:
+            - Effect: Allow
+              Action: sts:GetCallerIdentity
+              Resource: "*"
+        # List actions don't support resource-level scoping; the rest are scoped
+        # to this stack's SageMaker resources (the ML code names them iot-anomaly-*).
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:ListEndpointConfigs
+                - sagemaker:ListModels
+              Resource: "*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:DescribeEndpoint
+                - sagemaker:DeleteEndpoint
+                - sagemaker:DeleteEndpointConfig
+                - sagemaker:DeleteModel
+              Resource:
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/iot-anomaly-*"
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint-config/iot-anomaly-*"
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model/iot-anomaly-*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace: "IoTDeviceAnomalyDetection/Violations"
+      Events:
+        # Security Profiles
+        CreateProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles
+            Method: POST
+        ListProfiles:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles
+            Method: GET
+        GetProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles/{profileName}
+            Method: GET
+        UpdateProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles/{profileName}
+            Method: PUT
+        DeleteProfile:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles/{profileName}
+            Method: DELETE
+        AttachTarget:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles/{profileName}/targets
+            Method: PUT
+        DetachTarget:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /security-profiles/{profileName}/targets
+            Method: DELETE
+        # Violations
+        ListViolations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /violations
+            Method: GET
+        ListActiveViolations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /violations/active
+            Method: GET
+        AcknowledgeViolation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /violations/{deviceId}/{violationId}/acknowledge
+            Method: POST
+        # Devices
+        GetDeviceViolations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /devices/{deviceId}/violations
+            Method: GET
+        GetDeviceMetrics:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /devices/{deviceId}/metrics
+            Method: GET
+        # Thing Groups
+        GetGroupViolations:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /thinggroups/{groupName}/violations
+            Method: GET
+        GetGroupMetrics:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /thinggroups/{groupName}/metrics
+            Method: GET
+
+  AuthFailuresFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-auth-failures"
+      Handler: auth_failures.handler
+      CodeUri: src/
+      Description: Process IoT auth failures from CloudWatch Logs
+      Environment:
+        Variables:
+          EVENTS_STREAM: !Ref EventsStream
+      Policies:
+        - KinesisCrudPolicy:
+            StreamName: !Ref EventsStream
+
+  # Heartbeat Lambda - Sends periodic events to keep Flink watermarks advancing
+  HeartbeatFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-heartbeat"
+      Handler: heartbeat.handler
+      CodeUri: src/
+      Description: Send periodic heartbeat events to keep Flink watermarks advancing
+      Timeout: 10
+      MemorySize: 128
+      Environment:
+        Variables:
+          EVENTS_STREAM: !Ref EventsStream
+          RAW_INGEST_STREAM: !If [BasicIngestEnabled, !Ref RawIngestStream, !Ref "AWS::NoValue"]
+      Policies:
+        - KinesisCrudPolicy:
+            StreamName: !Ref EventsStream
+        - Statement:
+            - Effect: Allow
+              Action: kinesis:ListShards
+              Resource: !GetAtt EventsStream.Arn
+        - !If
+          - BasicIngestEnabled
+          - Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                  - kinesis:ListShards
+                Resource: !GetAtt RawIngestStream.Arn
+          - !Ref "AWS::NoValue"
+      Events:
+        ScheduledHeartbeat:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Description: Send heartbeat every minute to advance Flink watermarks
+            Enabled: true
+
+  # Lifecycle Enricher Lambda - Enriches connect/disconnect events with duration
+  LifecycleEnricherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-lifecycle-enricher"
+      Handler: lifecycle_enricher.handler
+      CodeUri: src/
+      Description: Enrich lifecycle events with disconnect duration
+      Timeout: 10
+      MemorySize: 256
+      Environment:
+        Variables:
+          EVENTS_STREAM: !Ref EventsStream
+          DEVICE_STATE_TABLE: !Ref DeviceStateTable
+      Policies:
+        - KinesisCrudPolicy:
+            StreamName: !Ref EventsStream
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DeviceStateTable
+
+  # Permission for IoT Rule to invoke Lifecycle Enricher Lambda
+  LifecycleEnricherPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt LifecycleEnricherFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !Sub "arn:aws:iot:${AWS::Region}:${AWS::AccountId}:rule/iotdeviceanomalydetection_lifecycle"
+
+  # CloudWatch Log Group for IoT Logs - Must be named exactly "AWSIotLogsV2" for IoT V2 logging
+  IoTLogsGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ManageIotLoggingCond
+    Properties:
+      LogGroupName: AWSIotLogsV2
+      RetentionInDays: 7
+
+  # Enable IoT V2 Logging - Required for auth failure detection
+  IoTLogging:
+    Type: AWS::IoT::Logging
+    Condition: ManageIotLoggingCond
+    Properties:
+      AccountId: !Ref AWS::AccountId
+      DefaultLogLevel: ERROR
+      RoleArn: !GetAtt IoTLoggingRole.Arn
+    DependsOn:
+      - IoTLogsGroup
+
+  # IAM Role for IoT Logging
+  IoTLoggingRole:
+    Type: AWS::IAM::Role
+    Condition: ManageIotLoggingCond
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-iot-logging-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: iot.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:PutMetricFilter
+                  - logs:PutRetentionPolicy
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:AWSIotLogsV2"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:AWSIotLogsV2:*"
+
+  # Subscription filter to send auth failures to Lambda
+  AuthFailuresSubscription:
+    Type: AWS::Logs::SubscriptionFilter
+    DependsOn: AuthFailuresPermission
+    Properties:
+      LogGroupName: !If [ManageIotLoggingCond, !Ref IoTLogsGroup, "AWSIotLogsV2"]
+      FilterName: !Sub "${AWS::StackName}-auth-failures"
+      FilterPattern: '{ $.reason = "AUTHORIZATION_FAILURE" }'
+      DestinationArn: !GetAtt AuthFailuresFunction.Arn
+
+  # Permission for CloudWatch Logs to invoke Lambda
+  AuthFailuresPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt AuthFailuresFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: logs.amazonaws.com
+      SourceArn: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:AWSIotLogsV2:*"
+
+  # Group Sync Lambda - Synchronizes device-to-thinggroup mappings
+  GroupSyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-group-sync"
+      Handler: group_sync.handler
+      CodeUri: src/
+      Description: Sync device-to-thinggroup mappings from IoT Registry
+      Timeout: 300
+      MemorySize: 512
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DeviceGroupsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - iot:ListThings
+                - iot:ListThingGroups
+                - iot:ListThingGroupsForThing
+                - iot:DescribeThing
+                - iot:DescribeThingGroup
+              Resource: "*"
+        - Statement:
+            - Effect: Allow
+              Action: sts:GetCallerIdentity
+              Resource: "*"
+      Events:
+        # Scheduled full sync every 5 minutes
+        ScheduledSync:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Description: Full sync of device-to-group mappings
+            Enabled: true
+        # EventBridge events for thing group membership changes
+        ThingCreated:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iot
+              detail-type:
+                - Thing Created
+        ThingDeleted:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iot
+              detail-type:
+                - Thing Deleted
+        ThingAddedToGroup:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iot
+              detail-type:
+                - Thing Added To Thing Group
+        ThingRemovedFromGroup:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source:
+                - aws.iot
+              detail-type:
+                - Thing Removed From Thing Group
+
+  # Analyzer Lambda - Rule-based violation detection from metrics stream
+  AnalyzerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-analyzer"
+      Handler: analyzer.handler
+      CodeUri: src/
+      Description: Analyze device metrics for rule-based violations
+      Timeout: 60
+      MemorySize: 512
+      ReservedConcurrentExecutions: !If [HasAnalyzerReservedConcurrency, !Ref AnalyzerReservedConcurrency, !Ref "AWS::NoValue"]
+      Environment:
+        Variables:
+          AWS_ACCOUNT_ID: !Ref AWS::AccountId
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProfilesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ViolationsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref DeviceGroupsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:InvokeEndpoint
+              Resource: !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/iot-anomaly-*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace: "IoTDeviceAnomalyDetection/Violations"
+      Events:
+        MetricsStream:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt MetricsTable.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 5
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT", "MODIFY"]}'
+
+  # ML Processor Lambda - Manages ML training and deployment lifecycle
+  MLProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ml-processor"
+      Handler: ml_processor.handler
+      CodeUri: src/
+      Description: Manage ML training and deployment lifecycle
+      Timeout: 300
+      MemorySize: 512
+      Environment:
+        Variables:
+          SAGEMAKER_ROLE_ARN: !GetAtt SageMakerRole.Arn
+          ML_MIN_DATA_POINTS: !Ref MLMinDataPoints
+          ML_MIN_DATA_AGE_DAYS: !Ref MLMinDataAgeDays
+          ML_RETRAIN_DAYS: !Ref MLRetrainDays
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProfilesTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref MetricsTable
+        - S3CrudPolicy:
+            BucketName: !Ref MLBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:CreateTrainingJob
+                - sagemaker:DescribeTrainingJob
+                - sagemaker:CreateModel
+                - sagemaker:CreateEndpointConfig
+                - sagemaker:CreateEndpoint
+                - sagemaker:UpdateEndpoint
+                - sagemaker:DescribeEndpoint
+                - sagemaker:DeleteEndpointConfig
+              Resource:
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/iot-anomaly-*"
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model/iot-anomaly-*"
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/iot-anomaly-*"
+                - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint-config/iot-anomaly-*"
+        - Statement:
+            - Effect: Allow
+              Action:
+                - iam:PassRole
+              Resource: !GetAtt SageMakerRole.Arn
+      Events:
+        # Scheduled execution every 15 minutes
+        ScheduledMLProcessing:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Process ML lifecycle for all ML-enabled profiles
+            Enabled: true
+
+  #############################################
+  # FLINK APPLICATION
+  #############################################
+
+  # CloudWatch Log Group for Flink application
+  FlinkLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/kinesis-analytics/${AWS::StackName}-flink"
+      RetentionInDays: 7
+
+  # CloudWatch Log Stream for Flink
+  FlinkLogStream:
+    Type: AWS::Logs::LogStream
+    Properties:
+      LogGroupName: !Ref FlinkLogGroup
+      LogStreamName: flink-app-logs
+
+  # Managed Flink Application
+  FlinkApplication:
+    Type: AWS::KinesisAnalyticsV2::Application
+    DependsOn:
+      - FlinkLogGroup
+      - FlinkLogStream
+    Properties:
+      ApplicationName: !Sub "${AWS::StackName}-flink"
+      RuntimeEnvironment: FLINK-1_18
+      ServiceExecutionRole: !GetAtt FlinkRole.Arn
+      ApplicationConfiguration:
+        ApplicationCodeConfiguration:
+          CodeContent:
+            S3ContentLocation:
+              BucketARN: !Sub "arn:aws:s3:::${AWS::StackName}-flink-${AWS::AccountId}-${AWS::Region}"
+              FileKey: flink-app/iot-device-anomaly-detection-flink.zip
+          CodeContentType: ZIPFILE
+        EnvironmentProperties:
+          PropertyGroups:
+            - PropertyGroupId: kinesis.analytics.flink.run.options
+              PropertyMap:
+                python: app.py
+                jarfile: lib/flink-sql-connectors-uber.jar
+            - PropertyGroupId: FlinkAppProperties
+              PropertyMap:
+                events.stream.name: !Sub "${AWS::StackName}-events"
+                metrics.table.name: !Sub "${AWS::StackName}-metrics"
+                aws.region: !Ref AWS::Region
+                stream.initpos: LATEST
+                window.size.minutes: !Sub "${WindowSizeMinutes}"
+                window.slide.minutes: !Sub "${WindowSlideMinutes}"
+                window.type: !Ref WindowType
+                metrics.ttl.hours: !Sub "${MetricsRetentionHours}"
+                raw.ingest.enabled: !If [BasicIngestEnabled, "true", "false"]
+                raw.stream.name: !If [BasicIngestEnabled, !Sub "${AWS::StackName}-raw-ingest", !Ref "AWS::NoValue"]
+                body.device.id.path: !If [HasBodyDevicePath, !Ref BasicIngestBodyDeviceIdPath, !Ref "AWS::NoValue"]
+        FlinkApplicationConfiguration:
+          CheckpointConfiguration:
+            ConfigurationType: CUSTOM
+            CheckpointingEnabled: true
+            CheckpointInterval: 60000
+            MinPauseBetweenCheckpoints: 5000
+          MonitoringConfiguration:
+            ConfigurationType: CUSTOM
+            LogLevel: INFO
+            MetricsLevel: APPLICATION
+          ParallelismConfiguration:
+            ConfigurationType: CUSTOM
+            Parallelism: !Ref FlinkParallelism
+            ParallelismPerKPU: 1
+            AutoScalingEnabled: !Ref FlinkAutoScalingEnabled
+      ApplicationDescription: IoT Device Anomaly Detection sliding window metrics aggregation
+      Tags:
+        - Key: Application
+          Value: !Ref AWS::StackName
+
+  # CloudWatch Logging for Flink Application
+  FlinkApplicationLogging:
+    Type: AWS::KinesisAnalyticsV2::ApplicationCloudWatchLoggingOption
+    Properties:
+      ApplicationName: !Ref FlinkApplication
+      CloudWatchLoggingOption:
+        LogStreamARN: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${FlinkLogGroup}:log-stream:${FlinkLogStream}"
+
+  #############################################
+  # OPERATIONAL ALARMS
+  #############################################
+
+  FlinkDowntimeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-flink-downtime"
+      AlarmDescription: Managed Flink application is down - metrics aggregation stopped
+      Namespace: AWS/KinesisAnalytics
+      MetricName: downtime
+      Dimensions:
+        - Name: Application
+          Value: !Ref FlinkApplication
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+
+  FlinkFailedCheckpointsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-flink-failed-checkpoints"
+      AlarmDescription: Flink checkpoints are failing - state recovery at risk
+      Namespace: AWS/KinesisAnalytics
+      MetricName: numberOfFailedCheckpoints
+      Dimensions:
+        - Name: Application
+          Value: !Ref FlinkApplication
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 3
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  EventsStreamIteratorAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-events-iterator-age"
+      AlarmDescription: Flink is falling behind on the events stream (consumer lag)
+      Namespace: AWS/Kinesis
+      MetricName: GetRecords.IteratorAgeMilliseconds
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref EventsStream
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 60000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  MetricsTableThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-metrics-throttle"
+      AlarmDescription: Metrics table is throttling - raise capacity or AutoScalingMaxCapacity
+      Namespace: AWS/DynamoDB
+      MetricName: ThrottledRequests
+      Dimensions:
+        - Name: TableName
+          Value: !Ref MetricsTable
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  AnalyzerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-analyzer-errors"
+      AlarmDescription: Analyzer Lambda errors - violations may be missed
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AnalyzerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  AnalyzerThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CreateAlarmsCond
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-analyzer-throttles"
+      AlarmDescription: Analyzer Lambda throttling - raise AnalyzerReservedConcurrency
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AnalyzerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  #############################################
+  # OUTPUTS
+  #############################################
+
+Outputs:
+  EventsStreamArn:
+    Description: Events Kinesis stream ARN
+    Value: !GetAtt EventsStream.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-EventsStreamArn"
+
+  ViolationsStreamArn:
+    Description: Violations Kinesis stream ARN
+    Value: !GetAtt ViolationsStream.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ViolationsStreamArn"
+
+  ProfilesTableArn:
+    Description: Profiles DynamoDB table ARN
+    Value: !GetAtt ProfilesTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ProfilesTableArn"
+
+  MetricsTableArn:
+    Description: Metrics DynamoDB table ARN
+    Value: !GetAtt MetricsTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-MetricsTableArn"
+
+  MetricsTableStreamArn:
+    Description: Metrics DynamoDB table stream ARN
+    Value: !GetAtt MetricsTable.StreamArn
+    Export:
+      Name: !Sub "${AWS::StackName}-MetricsTableStreamArn"
+
+  ViolationsTableArn:
+    Description: Violations DynamoDB table ARN
+    Value: !GetAtt ViolationsTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ViolationsTableArn"
+
+  DeviceGroupsTableArn:
+    Description: Device Groups DynamoDB table ARN
+    Value: !GetAtt DeviceGroupsTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DeviceGroupsTableArn"
+
+  DeviceStateTableArn:
+    Description: Device State DynamoDB table ARN
+    Value: !GetAtt DeviceStateTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DeviceStateTableArn"
+
+  MLBucketName:
+    Description: S3 bucket for ML artifacts
+    Value: !Ref MLBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-MLBucket"
+
+  FlinkCodeBucketName:
+    Description: S3 bucket for Flink code
+    Value: !Sub "${AWS::StackName}-flink-${AWS::AccountId}-${AWS::Region}"
+    Export:
+      Name: !Sub "${AWS::StackName}-FlinkCodeBucket"
+
+  AlertTopicArn:
+    Description: SNS topic for alerts
+    Value: !Ref AlertTopic
+    Export:
+      Name: !Sub "${AWS::StackName}-AlertTopicArn"
+
+  SageMakerRoleArn:
+    Description: SageMaker execution role ARN
+    Value: !GetAtt SageMakerRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-SageMakerRoleArn"
+
+  IoTRuleRoleArn:
+    Description: IoT Rule execution role ARN
+    Value: !GetAtt IoTRuleRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-IoTRuleRoleArn"
+
+  FlinkRoleArn:
+    Description: Flink execution role ARN
+    Value: !GetAtt FlinkRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-FlinkRoleArn"
+
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/Prod"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiEndpoint"
+
+  ApiGatewayId:
+    Description: API Gateway ID
+    Value: !Ref ApiGateway
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiGatewayId"
+
+  ApiFunctionArn:
+    Description: API Lambda function ARN
+    Value: !GetAtt ApiFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiFunctionArn"
+
+  GroupSyncFunctionArn:
+    Description: Group Sync Lambda function ARN
+    Value: !GetAtt GroupSyncFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-GroupSyncFunctionArn"
+
+  FlinkApplicationName:
+    Description: Managed Flink Application Name
+    Value: !Ref FlinkApplication
+    Export:
+      Name: !Sub "${AWS::StackName}-FlinkApplicationName"
+
+  FlinkLogGroupName:
+    Description: CloudWatch Log Group for Flink application
+    Value: !Ref FlinkLogGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-FlinkLogGroupName"
+
+  AnalyzerFunctionArn:
+    Description: Analyzer Lambda function ARN
+    Value: !GetAtt AnalyzerFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-AnalyzerFunctionArn"
+
+  RawIngestStreamName:
+    Condition: BasicIngestEnabled
+    Description: Raw ingest Kinesis stream (Basic Ingest forwards messages here)
+    Value: !Sub "${AWS::StackName}-raw-ingest"
+    Export:
+      Name: !Sub "${AWS::StackName}-RawIngestStream"
+
+  BasicIngestPublishPrefix:
+    Condition: BICreate
+    Description: Basic Ingest publish prefix for Path B - point devices at this + your topic
+    Value: "$aws/rules/iotdeviceanomalydetection_basic_ingest/"

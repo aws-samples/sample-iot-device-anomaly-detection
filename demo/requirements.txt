@@ -1,0 +1,10 @@
+# IoT Device Anomaly Detection demo - Python dependencies
+# Install with:  pip install -r demo/requirements.txt
+
+boto3>=1.28.0       # AWS SDK (IoT, CloudFormation, CloudWatch)
+requests>=2.31.0    # SigV4-signed calls to the IoT Device Anomaly Detection REST API
+
+# AWS IoT Device SDK v2 (Apache-2.0) for publishing device telemetry over MQTT/TLS
+# with X.509 client certs - the same SDK the test simulators use. Replaces Eclipse
+# Paho (EPL-2.0), whose license complicates redistribution. Pulls in awscrt.
+awsiotsdk>=1.11.0
