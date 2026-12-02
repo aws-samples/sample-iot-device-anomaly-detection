@@ -1087,7 +1087,10 @@ Resources:
             eventType,
             clientId as deviceId,
             timestamp() as ts,
-            ipAddress as sourceIp
+            ipAddress as sourceIp,
+            timestamp as eventTs,
+            versionNumber,
+            disconnectReason
           FROM '$aws/events/presence/+/+'
         AwsIotSqlVersion: "2016-03-23"
         Actions:

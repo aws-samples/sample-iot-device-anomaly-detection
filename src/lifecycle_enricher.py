@@ -75,24 +75,38 @@ def update_device_state(
     connection_state: str,
     timestamp: int,
     source_ip: Optional[str] = None,
-    disconnect_duration: Optional[int] = None
-) -> None:
+    disconnect_duration: Optional[int] = None,
+    version_number: Optional[int] = None
+) -> bool:
     """
-    Update device connection state in DynamoDB.
-    
+    Update device connection state in DynamoDB, unless a newer event is stored.
+
+    IoT Core lifecycle events can arrive out of order (and the IoT Rule invokes
+    this Lambda asynchronously, so concurrent invocations race). The write is
+    conditional so an older event never overwrites a newer one. Ordering is by
+    (versionNumber, event timestamp): versionNumber increases for each new
+    connection of a client ID, and the timestamp orders connect/disconnect
+    within one connection. Rows written before this change have no
+    lastVersion and are compared by timestamp only.
+
     Args:
         device_id: The device identifier
         connection_state: 'connected' or 'disconnected'
-        timestamp: Event timestamp in milliseconds
+        timestamp: Event timestamp in milliseconds (IoT Core event time)
         source_ip: Optional source IP address
         disconnect_duration: Optional calculated disconnect duration (ms)
-    
+        version_number: Optional lifecycle event versionNumber
+
+    Returns:
+        True if the state was written, False if a newer event was already
+        stored (stale event, state left unchanged).
+
     Raises:
         DynamoDBError: If DynamoDB update fails
     """
     try:
         table = get_device_state_table()
-        
+
         item = {
             'deviceId': device_id,
             'connectionState': connection_state,
@@ -100,19 +114,48 @@ def update_device_state(
             'ttl': int(time.time()) + STATE_TTL_SECONDS,
             'updatedAt': int(time.time() * 1000)
         }
-        
+
         if connection_state == 'disconnected':
             item['lastDisconnectTime'] = timestamp
-        
+
         if source_ip:
             item['lastSourceIp'] = source_ip
-            
+
         if disconnect_duration is not None:
             item['lastDisconnectDuration'] = disconnect_duration
-        
-        table.put_item(Item=item)
-        
+
+        values = {':ts': timestamp}
+        if version_number is not None:
+            item['lastVersion'] = version_number
+            values[':v'] = version_number
+            condition = (
+                'attribute_not_exists(deviceId)'
+                ' OR attribute_not_exists(lastEventTime)'
+                ' OR (attribute_not_exists(lastVersion) AND lastEventTime <= :ts)'
+                ' OR lastVersion < :v'
+                ' OR (lastVersion = :v AND lastEventTime <= :ts)'
+            )
+        else:
+            condition = (
+                'attribute_not_exists(deviceId)'
+                ' OR attribute_not_exists(lastEventTime)'
+                ' OR lastEventTime <= :ts'
+            )
+
+        table.put_item(
+            Item=item,
+            ConditionExpression=condition,
+            ExpressionAttributeValues=values
+        )
+        return True
+
     except ClientError as e:
+        if e.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+            logger.warning(
+                f"Stale {connection_state} event for {device_id} "
+                f"(ts={timestamp}, version={version_number}); newer state kept"
+            )
+            return False
         logger.error(f"DynamoDB error updating device state for {device_id}: {e}")
         raise DynamoDBError(f"Failed to update device state: {e}") from e
 
@@ -229,38 +272,57 @@ def process_lifecycle_event(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     event_type = event.get('eventType', '').lower()
     device_id = event.get('deviceId')
-    timestamp = event.get('ts', int(time.time() * 1000))
+    # Order state by the IoT Core event time (eventTs), not the rule's
+    # processing time (ts); fall back to ts for events without it.
+    timestamp = event.get('eventTs') or event.get('ts', int(time.time() * 1000))
     source_ip = event.get('sourceIp')
-    
+    version_number = event.get('versionNumber')
+    disconnect_reason = event.get('disconnectReason')
+
     # Initialize disconnect duration
     disconnect_duration = 0
-    
+
     if event_type == 'disconnected':
-        # Store disconnect time for later duration calculation
-        # DynamoDBError will propagate up if this fails
-        update_device_state(
-            device_id=device_id,
-            connection_state='disconnected',
-            timestamp=timestamp,
-            source_ip=source_ip
-        )
-        logger.info(f"Device {device_id} disconnected at {timestamp}")
-        
+        if disconnect_reason == 'DUPLICATE_CLIENTID':
+            # The old session was replaced by a new connection with the same
+            # client ID, so the device is still connected. Leave the state to
+            # the new session's 'connected' event.
+            logger.info(
+                f"Device {device_id} session replaced (DUPLICATE_CLIENTID) at "
+                f"{timestamp}; connection state unchanged"
+            )
+        else:
+            # Store disconnect time for later duration calculation
+            # DynamoDBError will propagate up if this fails
+            update_device_state(
+                device_id=device_id,
+                connection_state='disconnected',
+                timestamp=timestamp,
+                source_ip=source_ip,
+                version_number=version_number
+            )
+            logger.info(f"Device {device_id} disconnected at {timestamp}")
+
     elif event_type == 'connected':
         # Get previous state and calculate duration
         # DynamoDBError will propagate up if this fails
         device_state = get_device_state(device_id)
         disconnect_duration = calculate_disconnect_duration(device_state, timestamp)
-        
-        # Update state to connected
+
+        # Update state to connected (skipped if a newer event is stored)
         # DynamoDBError will propagate up if this fails
-        update_device_state(
+        written = update_device_state(
             device_id=device_id,
             connection_state='connected',
             timestamp=timestamp,
             source_ip=source_ip,
-            disconnect_duration=disconnect_duration
+            disconnect_duration=disconnect_duration,
+            version_number=version_number
         )
+        if not written:
+            # Stale connect: the stored state is newer, so a duration computed
+            # from it would be meaningless.
+            disconnect_duration = 0
         
         logger.info(
             f"Device {device_id} connected at {timestamp}, "
